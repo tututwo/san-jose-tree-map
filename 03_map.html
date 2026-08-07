@@ -1,0 +1,45 @@
+<!doctype html>
+<!-- 第 3 步 · d3 版。file:// 下 fetch 会被 CORS 挡,用 python3 -m http.server 起个静态服务再看。 -->
+<meta charset="utf-8">
+<title>San Jose 行道树 · 150 m 格网</title>
+<style>
+  body { margin: 0; background: #fff; font: 13px/1.4 system-ui, sans-serif; color: #333; }
+  #tip { position: fixed; pointer-events: none; background: #111; color: #fff;
+         padding: 4px 7px; border-radius: 3px; font-size: 12px; opacity: 0; }
+  h1 { font-size: 15px; font-weight: 600; margin: 14px 16px 0; }
+  p  { margin: 4px 16px 0; color: #777; font-size: 12px; }
+</style>
+<h1>San Jose 行道树 · 150 m 格网</h1>
+<p>点大小 = 格内株数,颜色 = 中位胸径(英尺);灰点 = 0 棵或未测。EPSG:32610 · data.sanjoseca.gov</p>
+<svg id="map"></svg>
+<div id="tip"></div>
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<script>
+const R   = { "(-1,0]": .7, "(0,3]": 1.4, "(3,8]": 2.0, "(8,15]": 2.6, "(15,Inf]": 3.2 };
+const PAL = { "(0,10]": "#faf7c0", "(10,20]": "#8dcd6f", "(20,30]": "#37ad71",
+              "(30,40]": "#157c8d", "(40,Inf]": "#152f5e" };
+
+Promise.all([d3.csv("grid.csv", d3.autoType), d3.csv("limits_xy.csv", d3.autoType)])
+.then(([grid, lim]) => {
+  const W = 1400, M = 16,
+        x = d3.scaleLinear(d3.extent(grid, d => d.x), [M, W - M]),
+        H = M * 2 + (x(1) - x(0)) * (d3.max(grid, d => d.y) - d3.min(grid, d => d.y)),
+        y = d3.scaleLinear(d3.extent(grid, d => d.y), [H - M, M]);
+
+  const svg = d3.select("#map").attr("width", W).attr("height", H), tip = d3.select("#tip");
+
+  svg.append("g").attr("fill", "none").attr("stroke", "#8c8c8c").attr("stroke-width", .5)
+    .selectAll("path")
+    .data(d3.groups(lim, d => `${d.geom}-${d.part}-${d.hole}`))   // 环:飞地的洞自己讲故事
+    .join("path").attr("d", ([, r]) => d3.line(d => x(d.x), d => y(d.y))(r) + "Z");
+
+  svg.append("g").selectAll("circle").data(grid).join("circle")
+    .attr("cx", d => x(d.x)).attr("cy", d => y(d.y))
+    .attr("r",    d => R[d.size_cl])
+    .attr("fill", d => PAL[d.color_cl] || "#d1d1d1")
+    .on("pointerenter", (e, d) => tip.style("opacity", 1)
+        .text(`${d.n} 棵 · 中位胸径 ${d.diam ?? "—"} ft`)
+        .style("left", e.clientX + 12 + "px").style("top", e.clientY + 12 + "px"))
+    .on("pointerleave", () => tip.style("opacity", 0));
+});
+</script>
