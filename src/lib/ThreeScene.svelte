@@ -255,7 +255,7 @@
     const float TAU = 6.2831853;
 
     vec2 swirl(vec2 p, float time) {
-      float k1 = TAU / 440.0;
+      float k1 = TAU / 420.0;
       float k2 = TAU / 140.0;
       float u = sin(p.x * k1 + 0.4 * time) * cos(p.y * k1 * 1.3 + 1.7);
       float v = sin(p.y * k1 * 0.9 + 2.3 + 0.3 * time) * cos(p.x * k1 * 1.1 + 4.1);
