@@ -27,6 +27,18 @@
   const CELL_SIZE = 150
   const KERNEL_SCALE = 1.5
   const THRESHOLD = (1 - 1 / KERNEL_SCALE ** 2) ** 2
+  const STAGGER = 1
+  const FLIGHT = 2.2
+  const INTRO_TOTAL = STAGGER + FLIGHT
+  const FADE_DURATION = 0.6
+  const BOUNDARY_OPACITY = 0.75
+  const START_SCALE = 4
+  const START_ROTATION = 0.9
+  const START_JITTER = 12
+  const NEIGH_CELLS = 1
+  const DELAY_JITTER = 0.08
+  const KERNEL_START = 3
+  const ZOOM_START = 3.5
 
   type Rgb = [number, number, number]
 
@@ -160,7 +172,16 @@
     }
   }
 
-  function makeCircleGeometry(cells: GridCell[], kernel: boolean): THREE.InstancedBufferGeometry {
+  function hash01(x: number, y: number, channel: number): number {
+    const value = Math.sin(x * 127.1 + y * 311.7 + channel * 74.7) * 43758.5453
+    return value - Math.floor(value)
+  }
+
+  function makeCircleGeometry(
+    cells: GridCell[],
+    kernel: boolean,
+    mapHeight: number,
+  ): THREE.InstancedBufferGeometry {
     const geometry = new THREE.InstancedBufferGeometry()
     geometry.setIndex([0, 1, 2, 0, 2, 3])
     geometry.setAttribute(
@@ -171,17 +192,49 @@
     const centers = new Float32Array(cells.length * 2)
     const radii = new Float32Array(cells.length)
     const colors = new Float32Array(cells.length * 3)
+    const starts = new Float32Array(cells.length * 2)
+    const delays = new Float32Array(cells.length)
+    const mapCenterX = WIDTH / 2
+    const mapCenterY = mapHeight / 2
+    const rotationCos = Math.cos(START_ROTATION)
+    const rotationSin = Math.sin(START_ROTATION)
     for (let index = 0; index < cells.length; index += 1) {
       const cell = cells[index]
       centers[index * 2] = cell.mapX
       centers[index * 2 + 1] = cell.mapY
-      radii[index] = cell.radius * (kernel ? KERNEL_SCALE : 1)
+      radii[index] = cell.radius
       colors.set(cell.color, index * 3)
+
+      if (kernel) {
+        const dx = cell.mapX - mapCenterX
+        const dy = cell.mapY - mapCenterY
+        const jitterRadius = START_JITTER * hash01(cell.x, cell.y, 4)
+        const jitterAngle = hash01(cell.x, cell.y, 5) * Math.PI * 2
+        starts[index * 2] =
+          mapCenterX +
+          (dx * rotationCos - dy * rotationSin) * START_SCALE +
+          Math.cos(jitterAngle) * jitterRadius
+        starts[index * 2 + 1] =
+          mapCenterY +
+          (dx * rotationSin + dy * rotationCos) * START_SCALE +
+          Math.sin(jitterAngle) * jitterRadius
+
+        const blockX = Math.floor(cell.x / (CELL_SIZE * NEIGH_CELLS))
+        const blockY = Math.floor(cell.y / (CELL_SIZE * NEIGH_CELLS))
+        delays[index] =
+          hash01(blockX, blockY, 6) * (STAGGER - DELAY_JITTER) +
+          hash01(cell.x, cell.y, 7) * DELAY_JITTER
+      } else {
+        starts[index * 2] = cell.mapX
+        starts[index * 2 + 1] = cell.mapY
+      }
     }
 
     geometry.setAttribute('aCenter', new THREE.InstancedBufferAttribute(centers, 2))
     geometry.setAttribute('aRadius', new THREE.InstancedBufferAttribute(radii, 1))
     geometry.setAttribute('aColor', new THREE.InstancedBufferAttribute(colors, 3))
+    geometry.setAttribute('aStart', new THREE.InstancedBufferAttribute(starts, 2))
+    geometry.setAttribute('aDelay', new THREE.InstancedBufferAttribute(delays, 1))
     geometry.instanceCount = cells.length
     return geometry
   }
@@ -190,13 +243,36 @@
     attribute vec2 aCenter;
     attribute float aRadius;
     attribute vec3 aColor;
+    attribute vec2 aStart;
+    attribute float aDelay;
+    uniform float uElapsed;
+    uniform float uKernel;
     varying vec2 vKernel;
     varying vec3 vColor;
+
+    const float FLIGHT = ${FLIGHT.toFixed(4)};
+    const float SWIRL_AMP = 60.0;
+    const float TAU = 6.2831853;
+
+    vec2 swirl(vec2 p, float time) {
+      float k1 = TAU / 440.0;
+      float k2 = TAU / 140.0;
+      float u = sin(p.x * k1 + 0.4 * time) * cos(p.y * k1 * 1.3 + 1.7);
+      float v = sin(p.y * k1 * 0.9 + 2.3 + 0.3 * time) * cos(p.x * k1 * 1.1 + 4.1);
+      u += 0.5 * sin(p.y * k2 + 0.6 * time) * cos(p.x * k2 * 1.2);
+      v += 0.5 * sin(p.x * k2 * 0.8 + 1.1) * cos(p.y * k2 + 0.5 * time);
+      return vec2(u, v);
+    }
 
     void main() {
       vKernel = position.xy;
       vColor = aColor;
-      vec3 mapPosition = vec3(aCenter + position.xy * aRadius, 0.0);
+      float t = clamp((uElapsed - aDelay) / FLIGHT, 0.0, 1.0);
+      float eased = 1.0 - pow(1.0 - t, 3.0);
+      vec2 center = mix(aStart, aCenter, eased);
+      float envelope = sin(3.14159265 * t);
+      center += SWIRL_AMP * envelope * swirl(center, uElapsed);
+      vec3 mapPosition = vec3(center + position.xy * (aRadius * uKernel), 0.0);
       gl_Position = projectionMatrix * modelViewMatrix * vec4(mapPosition, 1.0);
     }
   `
@@ -251,8 +327,12 @@
       const populated = map.cells.filter((cell) => cell.n > 0)
       const empty = map.cells.filter((cell) => cell.n === 0)
 
-      const fieldGeometry = makeCircleGeometry(populated, true)
+      const fieldGeometry = makeCircleGeometry(populated, true, map.height)
       const fieldMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+          uElapsed: { value: 0 },
+          uKernel: { value: KERNEL_START },
+        },
         vertexShader: circleVertexShader,
         fragmentShader: `
           varying vec2 vKernel;
@@ -282,10 +362,16 @@
       const fieldScene = new THREE.Scene()
       fieldScene.add(fieldMesh)
 
-      const fabricGeometry = makeCircleGeometry(empty, false)
+      const fabricGeometry = makeCircleGeometry(empty, false, map.height)
       const fabricMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+          uElapsed: { value: INTRO_TOTAL },
+          uKernel: { value: 1 },
+          uOpacity: { value: 0 },
+        },
         vertexShader: circleVertexShader,
         fragmentShader: `
+          uniform float uOpacity;
           varying vec2 vKernel;
           varying vec3 vColor;
 
@@ -294,7 +380,7 @@
             float edge = max(fwidth(distanceSquared), 1e-4);
             float alpha = 1.0 - smoothstep(1.0 - edge, 1.0 + edge, distanceSquared);
             if (alpha <= 0.0) discard;
-            gl_FragColor = vec4(vColor, alpha);
+            gl_FragColor = vec4(vColor, alpha * uOpacity);
           }
         `,
         transparent: true,
@@ -361,7 +447,7 @@
       const boundaryMaterial = new THREE.LineBasicMaterial({
         color: '#35525b',
         transparent: true,
-        opacity: 0.75,
+        opacity: 0,
         depthTest: false,
         depthWrite: false,
       })
@@ -422,8 +508,16 @@
       }
       controls.addEventListener('change', onControlsChange)
 
+      let introDone = false
+      let introRaf = 0
+
       const pointer = new THREE.Vector3()
       const inspect = (event: PointerEvent) => {
+        if (!introDone) {
+          tooltip = null
+          return
+        }
+
         const rect = canvas.getBoundingClientRect()
         pointer.set(
           ((event.clientX - rect.left) / rect.width) * 2 - 1,
@@ -454,12 +548,69 @@
       }
       inspectPointer = inspect
 
+      const skipIntro = () => finishIntro()
+      const skipEvents = ['pointerdown', 'wheel', 'keydown'] as const
+      const removeSkipListeners = () => {
+        for (const event of skipEvents) canvas.removeEventListener(event, skipIntro)
+      }
+      const setIntroState = (elapsed: number) => {
+        fieldMaterial.uniforms.uElapsed.value = elapsed
+        const fade = THREE.MathUtils.clamp(
+          (elapsed - (INTRO_TOTAL - FADE_DURATION)) / FADE_DURATION,
+          0,
+          1,
+        )
+        fabricMaterial.uniforms.uOpacity.value = fade
+        boundaryMaterial.opacity = fade * BOUNDARY_OPACITY
+
+        const progress = THREE.MathUtils.clamp(elapsed / INTRO_TOTAL, 0, 1)
+        const settle = THREE.MathUtils.smoothstep(progress, 0.35, 1)
+        const kernel = KERNEL_START + (KERNEL_SCALE - KERNEL_START) * settle
+        fieldMaterial.uniforms.uKernel.value = kernel
+        compositeMaterial.uniforms.uThreshold.value = (1 - 1 / kernel ** 2) ** 2
+        camera.zoom =
+          ZOOM_START + (1 - ZOOM_START) * THREE.MathUtils.smoothstep(progress, 0, 1)
+        camera.updateProjectionMatrix()
+      }
+      function finishIntro() {
+        if (introDone) return
+        introDone = true
+        cancelAnimationFrame(introRaf)
+        removeSkipListeners()
+        setIntroState(INTRO_TOTAL)
+        controls.enabled = true
+        controls.update()
+        render()
+      }
+
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        finishIntro()
+      } else {
+        for (const event of skipEvents) canvas.addEventListener(event, skipIntro)
+        controls.enabled = false
+        setIntroState(0)
+      }
+
       const resizeObserver = new ResizeObserver(resize)
       resizeObserver.observe(canvas)
       resize()
 
+      if (!introDone) {
+        const introStart = performance.now()
+        const tick = (now: number) => {
+          const elapsed = (now - introStart) / 1000
+          setIntroState(elapsed)
+          render()
+          if (elapsed >= INTRO_TOTAL) finishIntro()
+          else introRaf = requestAnimationFrame(tick)
+        }
+        introRaf = requestAnimationFrame(tick)
+      }
+
       return () => {
         if (inspectPointer === inspect) inspectPointer = () => {}
+        cancelAnimationFrame(introRaf)
+        removeSkipListeners()
         resizeObserver.disconnect()
         controls.removeEventListener('change', onControlsChange)
         controls.stopListenToKeyEvents()
